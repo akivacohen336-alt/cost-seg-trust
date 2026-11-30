@@ -3,6 +3,7 @@ import AdminHeader from "@/components/AdminHeader";
 import { requireAdmin } from "@/lib/admin-auth";
 import { ensureSchema } from "@/lib/migrate";
 import { runDeadlines } from "@/lib/suppliers";
+import { queueHubSpotSync } from "@/lib/hubspot-sync";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Cost Seg Trust · Admin", robots: { index: false } };
@@ -19,6 +20,8 @@ export default async function AdminLayout({ children }: { children: React.ReactN
     lastRun = Date.now();
     after(() => runDeadlines().catch(e => console.error("runDeadlines", e)));
   }
+  // Keeps HubSpot current with anything done on the dashboard (at most every 2 minutes).
+  queueHubSpotSync();
   return (
     <>
       <AdminHeader />

@@ -3,9 +3,18 @@ import { db } from "./db";
 
 type Result = { status: "sent" | "failed" | "skipped"; providerId?: string; error?: string };
 
-async function record(dealId: string | null, channel: "email" | "sms", recipient: string, purpose: string, r: Result) {
-  await db()`insert into notifications (deal_id, channel, recipient, purpose, status, provider_id, error)
-             values (${dealId}, ${channel}, ${recipient}, ${purpose}, ${r.status}, ${r.providerId ?? null}, ${r.error ?? null})`;
+type Copy = { subject?: string; text?: string };
+
+/** Supplier quote links and login links are private keys: never keep them in the saved copy that goes to HubSpot. */
+export const redactLinks = (text: string) =>
+  text
+    .replace(/https?:\/\/\S*?\/(q|partner)\/[A-Za-z0-9._~%-]+/g, "[private link]")
+    .replace(/https?:\/\/\S*?[?&]token=[A-Za-z0-9._~%-]+/g, "[private link]");
+
+async function record(dealId: string | null, channel: "email" | "sms", recipient: string, purpose: string, r: Result, copy: Copy = {}) {
+  await db()`insert into notifications (deal_id, channel, recipient, purpose, status, provider_id, error, subject, body_text)
+             values (${dealId}, ${channel}, ${recipient}, ${purpose}, ${r.status}, ${r.providerId ?? null}, ${r.error ?? null},
+                     ${copy.subject?.slice(0, 500) ?? null}, ${copy.text == null ? null : redactLinks(copy.text).slice(0, 20000)})`;
   return r;
 }
 
@@ -15,8 +24,9 @@ export async function sendEmail(opts: {
 }): Promise<Result> {
   const to = [opts.to].flat();
   const recipient = to.join(", ");
+  const copy = { subject: opts.subject, text: opts.text };
   if (!config.resend.apiKey) {
-    return record(opts.dealId ?? null, "email", recipient, opts.purpose, { status: "skipped", error: "Email service not configured" });
+    return record(opts.dealId ?? null, "email", recipient, opts.purpose, { status: "skipped", error: "Email service not configured" }, copy);
   }
   try {
     const res = await fetch(config.resend.baseUrl + "/emails", {
@@ -31,9 +41,9 @@ export async function sendEmail(opts: {
     });
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(body?.message ?? `HTTP ${res.status}`);
-    return record(opts.dealId ?? null, "email", recipient, opts.purpose, { status: "sent", providerId: body?.id });
+    return record(opts.dealId ?? null, "email", recipient, opts.purpose, { status: "sent", providerId: body?.id }, copy);
   } catch (e) {
-    return record(opts.dealId ?? null, "email", recipient, opts.purpose, { status: "failed", error: (e as Error).message });
+    return record(opts.dealId ?? null, "email", recipient, opts.purpose, { status: "failed", error: (e as Error).message }, copy);
   }
 }
 

@@ -21,15 +21,58 @@ export class HubSpotError extends Error {
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
+// The key comes from the HUBSPOT_PRIVATE_APP_TOKEN setting, or from the one
+// pasted on the dashboard's Settings page (kept in app_settings).
+let saved: { token: string | null; at: number } | null = null;
+
+export async function hubspotToken(): Promise<string | null> {
+  if (config.hubspot.token) return config.hubspot.token;
+  if (saved && Date.now() - saved.at < 60_000) return saved.token;
+  try {
+    const [row] = await db()`select value from app_settings where key = 'hubspot_token'`;
+    saved = { token: (row?.value as any)?.token ?? null, at: Date.now() };
+  } catch {
+    saved = { token: null, at: Date.now() };
+  }
+  return saved.token;
+}
+
+export const hubspotConnected = async () => !!(await hubspotToken());
+
+/** Checks a key against HubSpot and saves it. Returns an error message, or null when it works. */
+export async function saveHubSpotToken(token: string): Promise<string | null> {
+  const t = token.trim();
+  if (!t) {
+    await db()`delete from app_settings where key in ('hubspot_token', 'hubspot_pipeline')`;
+    saved = null;
+    return null;
+  }
+  try {
+    const res = await fetch(config.hubspot.baseUrl + "/crm/v3/objects/contacts?limit=1", {
+      headers: { Authorization: `Bearer ${t}` }, signal: AbortSignal.timeout(10_000),
+    });
+    if (res.status === 401) return "HubSpot did not accept that key. Copy it again (use the Copy button in HubSpot) and paste it here.";
+    if (res.status === 403) return "That key is missing permissions. In HubSpot, open the app's Scopes and tick every box in the list, then copy the key again.";
+    if (!res.ok) return `HubSpot answered ${res.status}. Try again in a minute.`;
+  } catch (e) {
+    return `Could not reach HubSpot: ${(e as Error).message}`;
+  }
+  await db()`insert into app_settings (key, value) values ('hubspot_token', ${db().json({ token: t })})
+             on conflict (key) do update set value = excluded.value, updated_at = now()`;
+  saved = { token: t, at: Date.now() };
+  return null;
+}
+
 async function hs<T = any>(method: string, path: string, body?: unknown, attempt = 0): Promise<T> {
-  if (!config.hubspot.token) throw new HubSpotError("HubSpot is not configured", 0);
+  const token = await hubspotToken();
+  if (!token) throw new HubSpotError("HubSpot is not configured", 0);
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 10_000);
   let res: Response;
   try {
     res = await fetch(config.hubspot.baseUrl + path, {
       method,
-      headers: { Authorization: `Bearer ${config.hubspot.token}`, "Content-Type": "application/json" },
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: ctl.signal,
     });
@@ -58,14 +101,24 @@ const safeJson = (t: string) => { try { return JSON.parse(t); } catch { return t
 
 type PipelineCache = { pipelineId: string; stages: Record<StageKey, string> };
 
-export async function ensureRequestIdProperty() {
+async function ensureProperty(objectType: "deals" | "contacts" | "companies", def: Record<string, unknown> & { name: string }) {
   try {
-    await hs("GET", `/crm/v3/properties/deals/${REQUEST_ID_PROPERTY}`);
+    await hs("GET", `/crm/v3/properties/${objectType}/${def.name}`);
     return "exists" as const;
   } catch (e) {
     if (!(e instanceof HubSpotError) || e.status !== 404) throw e;
   }
-  await hs("POST", "/crm/v3/properties/deals", {
+  try {
+    await hs("POST", `/crm/v3/properties/${objectType}`, def);
+  } catch (e) {
+    if (!(e instanceof HubSpotError) || e.status !== 409) throw e; // made a moment ago by another run
+    return "exists" as const;
+  }
+  return "created" as const;
+}
+
+export function ensureRequestIdProperty() {
+  return ensureProperty("deals", {
     name: REQUEST_ID_PROPERTY,
     label: "Cost Seg Trust request ID",
     description: "Set by the Cost Seg Trust website. Unique per quote request; prevents duplicate deals.",
@@ -74,7 +127,23 @@ export async function ensureRequestIdProperty() {
     fieldType: "text",
     hasUniqueValue: true,
   });
-  return "created" as const;
+}
+
+export const ROLE_PROPERTY = "cst_role";
+export const ROLES = ["Client", "Vendor", "Referral partner", "Website contact"] as const;
+export type Role = (typeof ROLES)[number];
+
+/** "Cost Seg Trust role" on contacts, so clients, vendors and partners can be filtered apart in HubSpot. */
+export function ensureRoleProperty() {
+  return ensureProperty("contacts", {
+    name: ROLE_PROPERTY,
+    label: "Cost Seg Trust role",
+    description: "Set by the Cost Seg Trust website: Client, Vendor, Referral partner or Website contact.",
+    groupName: "contactinformation",
+    type: "enumeration",
+    fieldType: "select",
+    options: ROLES.map((r, i) => ({ label: r, value: r, displayOrder: i })),
+  });
 }
 
 export async function ensurePipeline(): Promise<PipelineCache> {
@@ -83,15 +152,22 @@ export async function ensurePipeline(): Promise<PipelineCache> {
   );
   let pipeline = list.results.find(p => p.label.trim().toLowerCase() === config.hubspot.pipelineLabel.toLowerCase());
   if (!pipeline) {
-    pipeline = await hs("POST", "/crm/v3/pipelines/deals", {
-      label: config.hubspot.pipelineLabel,
-      displayOrder: 99,
-      stages: STAGES.map((s, i) => ({
-        label: s.label,
-        displayOrder: i,
-        metadata: { probability: s.probability, ...("closed" in s ? { isClosed: "true" } : {}) },
-      })),
-    });
+    try {
+      pipeline = await hs("POST", "/crm/v3/pipelines/deals", {
+        label: config.hubspot.pipelineLabel,
+        displayOrder: 99,
+        stages: STAGES.map((s, i) => ({
+          label: s.label,
+          displayOrder: i,
+          metadata: { probability: s.probability, ...("closed" in s ? { isClosed: "true" } : {}) },
+        })),
+      });
+    } catch (e) {
+      // HubSpot's free plan allows one deal pipeline. Then our stages are
+      // added to that pipeline instead (stages already there are left alone).
+      if (!(e instanceof HubSpotError) || ![400, 402, 403].includes(e.status) || !list.results.length) throw e;
+      pipeline = list.results[0];
+    }
   }
   const p = pipeline!;
   const stages = {} as Record<StageKey, string>;
@@ -116,22 +192,33 @@ async function pipelineIds(): Promise<PipelineCache> {
   const [row] = await db()`select value from app_settings where key = 'hubspot_pipeline'`;
   if (row) return row.value as PipelineCache;
   await ensureRequestIdProperty();
+  await ensureRoleProperty();
   return ensurePipeline();
 }
 
 export async function setupHubSpot() {
   const property = await ensureRequestIdProperty();
+  await ensureRoleProperty();
   const pipeline = await ensurePipeline();
   return { property, pipeline };
 }
 
 // ---------- Contacts ----------
 
-export type ContactInput = { email: string; firstName: string; lastName: string; phone?: string | null };
+export type ContactInput = {
+  email: string; firstName: string; lastName: string; phone?: string | null;
+  company?: string | null;
+  /** Set on every sync. */
+  role?: Role;
+  /** Set only when the contact is new to HubSpot (a website message never relabels a client). */
+  roleIfNew?: Role;
+};
 
 export async function upsertContact(c: ContactInput, knownId?: string | null): Promise<string> {
   const properties: Record<string, string> = { email: c.email, firstname: c.firstName, lastname: c.lastName };
   if (c.phone) properties.phone = c.phone;
+  if (c.company) properties.company = c.company;
+  if (c.role) properties[ROLE_PROPERTY] = c.role;
 
   if (knownId) {
     try {
@@ -148,7 +235,9 @@ export async function upsertContact(c: ContactInput, knownId?: string | null): P
     return existing;
   }
   try {
-    const created = await hs<{ id: string }>("POST", "/crm/v3/objects/contacts", { properties });
+    const created = await hs<{ id: string }>("POST", "/crm/v3/objects/contacts", {
+      properties: c.roleIfNew && !c.role ? { ...properties, [ROLE_PROPERTY]: c.roleIfNew } : properties,
+    });
     return created.id;
   } catch (e) {
     // Created by someone else a moment ago: HubSpot answers 409 and names the id.
@@ -244,6 +333,102 @@ export async function updateDealStage(hubspotDealId: string, stage: StageKey) {
 }
 
 export async function associateDealWithContact(dealId: string, contactId: string) {
-  // Default association; HubSpot treats a repeat call as a no-op.
-  await hs("PUT", `/crm/v4/objects/deals/${dealId}/associations/default/contacts/${contactId}`);
+  await associate("deals", dealId, "contacts", contactId);
+}
+
+type ObjectType = "deals" | "contacts" | "companies";
+
+/** Default association; HubSpot treats a repeat call as a no-op. */
+export async function associate(from: ObjectType, fromId: string, to: ObjectType, toId: string) {
+  await hs("PUT", `/crm/v4/objects/${from}/${fromId}/associations/default/${to}/${toId}`);
+}
+
+// ---------- Companies (vendors) ----------
+
+export type CompanyInput = { name: string; domain?: string | null; phone?: string | null; description?: string | null; type?: "VENDOR" | "PARTNER" };
+
+const FREE_MAIL = /^(gmail|googlemail|yahoo|ymail|hotmail|outlook|live|msn|aol|icloud|me|mac|proton|protonmail|gmx|comcast|att|verizon)\./i;
+
+/** The company website domain from an email address, or null for free mail (gmail.com and the like). */
+export function domainFromEmail(email: string): string | null {
+  const d = email.split("@")[1]?.trim().toLowerCase();
+  return d && !FREE_MAIL.test(d) ? d : null;
+}
+
+/**
+ * Creates or updates a company. HubSpot itself often makes a company from a
+ * contact's email domain, so a company with the same domain is reused
+ * instead of making a second one.
+ */
+export async function upsertCompany(c: CompanyInput, knownId?: string | null): Promise<string> {
+  const properties: Record<string, string> = { name: c.name };
+  if (c.domain) properties.domain = c.domain;
+  if (c.phone) properties.phone = c.phone;
+  if (c.description) properties.description = c.description.slice(0, 2000);
+  if (c.type) properties.type = c.type;
+  if (knownId) {
+    try {
+      await hs("PATCH", `/crm/v3/objects/companies/${knownId}`, { properties });
+      return knownId;
+    } catch (e) {
+      if (!(e instanceof HubSpotError) || e.status !== 404) throw e;
+    }
+  }
+  if (c.domain) {
+    const found = await hs<{ results: { id: string }[] }>("POST", "/crm/v3/objects/companies/search", {
+      filterGroups: [{ filters: [{ propertyName: "domain", operator: "EQ", value: c.domain }] }],
+      properties: ["name", "domain"], limit: 1,
+    });
+    if (found.results[0]) {
+      await hs("PATCH", `/crm/v3/objects/companies/${found.results[0].id}`, { properties });
+      return found.results[0].id;
+    }
+  }
+  const created = await hs<{ id: string }>("POST", "/crm/v3/objects/companies", { properties });
+  return created.id;
+}
+
+// ---------- Emails and notes (correspondence) ----------
+
+// HubSpot's built-in association type ids.
+const ASSOC = {
+  emails: { contacts: 198, companies: 186, deals: 210 },
+  notes: { contacts: 202, companies: 190, deals: 214 },
+} as const;
+
+type Links = { contacts?: string[]; companies?: string[]; deals?: string[] };
+
+const assocList = (kind: keyof typeof ASSOC, links: Links) =>
+  (Object.keys(ASSOC[kind]) as (keyof Links)[]).flatMap(t =>
+    [...new Set(links[t] ?? [])].map(id => ({
+      to: { id }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: ASSOC[kind][t] }],
+    })));
+
+export type EmailLog = {
+  at: Date; subject: string; text: string; from: string; to: string[]; status: "SENT" | "FAILED";
+};
+
+/** Logs an email the site sent on the timeline of its contacts, companies and deal. */
+export async function logEmail(e: EmailLog, links: Links): Promise<string> {
+  const created = await hs<{ id: string }>("POST", "/crm/v3/objects/emails", {
+    properties: {
+      hs_timestamp: e.at.toISOString(),
+      hs_email_direction: "EMAIL",
+      hs_email_status: e.status,
+      hs_email_subject: e.subject.slice(0, 500),
+      hs_email_text: e.text.slice(0, 60000),
+      hs_email_headers: JSON.stringify({ from: { email: e.from }, to: e.to.map(email => ({ email })) }),
+    },
+    associations: assocList("emails", links),
+  });
+  return created.id;
+}
+
+/** Adds a note to the timeline of its contacts, companies and deal. */
+export async function addNote(at: Date, html: string, links: Links): Promise<string> {
+  const created = await hs<{ id: string }>("POST", "/crm/v3/objects/notes", {
+    properties: { hs_timestamp: at.toISOString(), hs_note_body: html.slice(0, 60000) },
+    associations: assocList("notes", links),
+  });
+  return created.id;
 }

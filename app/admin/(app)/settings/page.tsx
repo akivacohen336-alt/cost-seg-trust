@@ -1,6 +1,7 @@
 import { config, integrationStatus, quoteWindowText } from "@/lib/config";
 import { db } from "@/lib/db";
-import SettingsActions, { DeadlineCheck } from "@/components/SettingsActions";
+import SettingsActions, { DeadlineCheck, HubSpotCard } from "@/components/SettingsActions";
+import { hubspotConnected } from "@/lib/hubspot";
 import TeamInviteForm from "@/components/TeamInviteForm";
 import { dateOnly } from "@/components/ui";
 import { currentAdmin } from "@/lib/admin-auth";
@@ -10,12 +11,15 @@ import { removeTeamLogin } from "../../team-actions";
 export default async function SettingsPage() {
   const s = integrationStatus();
   const [pipe] = await db()`select value, updated_at from app_settings where key = 'hubspot_pipeline'`;
+  const [last] = await db()`select updated_at from app_settings where key = 'hubspot_last_sync'`;
+  const hubspot = await hubspotConnected();
+  const lastSync = last ? new Date(last.updated_at).toLocaleString("en-US", { timeZone: "America/New_York", dateStyle: "medium", timeStyle: "short" }) + " ET" : null;
   const [me, team] = await Promise.all([currentAdmin(), listTeam()]);
   const rows: [string, boolean, string][] = [
     ["Database", s.database, "Stores deals, clients and suppliers."],
     ["Admin login", s.adminLogin, "Password sign-in for this dashboard."],
     ["Email alerts (Resend)", s.email, `New requests, deal updates and website messages are emailed to ${config.owner.emails.join(" and ")}.`],
-    ["HubSpot", s.hubspot, pipe ? `Pipeline "${config.hubspot.pipelineLabel}" is set up.` : "Contacts and deals sync once connected."],
+    ["HubSpot", hubspot, hubspot && pipe ? "Clients, vendors, partners, deals and emails are sent to HubSpot." : "Paste your HubSpot key below to connect."],
     ["AI (Claude)", s.ai, "Reads supplier proposal PDFs into standard numbers and writes the comparison summary."],
     ["Hourly scheduler", s.scheduler, `Runs the ${quoteWindowText()} clock: reminders after ${config.reminderAfterHours} hours, then closes the window. It also runs whenever you open this dashboard.`],
   ];
@@ -52,7 +56,8 @@ export default async function SettingsPage() {
         </table>
       </div>
       {me?.owner ? <TeamInviteForm /> : null}
-      <SettingsActions hubspot={s.hubspot} alerts={s.email} />
+      <HubSpotCard connected={hubspot} lastSync={lastSync} />
+      <SettingsActions alerts={s.email} />
       <DeadlineCheck />
     </>
   );

@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { contactSchema, saveContactMessage } from "@/lib/contact";
 import { ensureSchema } from "@/lib/migrate";
+import { queueHubSpotSync } from "@/lib/hubspot-sync";
 
 export const runtime = "nodejs";
 
@@ -24,6 +25,7 @@ export async function POST(req: Request) {
   try {
     await ensureSchema();
     await saveContactMessage(parsed.data);
+    queueHubSpotSync(true);
     return NextResponse.json({ ok: true });
   } catch (e) {
     console.error("contact message failed", e);

@@ -1,6 +1,6 @@
 import { config } from "./config";
 import { db, logEvent } from "./db";
-import { associateDealWithContact, updateDealStage, upsertContact, upsertDeal } from "./hubspot";
+import { associate, associateDealWithContact, hubspotConnected, updateDealStage, upsertContact, upsertDeal } from "./hubspot";
 import { notifyOwnerOfNewDeal, usd } from "./notify";
 import { stageLabel, type StageKey } from "./stages";
 import { cityState, splitName, type QuoteRequest } from "./validation";
@@ -102,13 +102,18 @@ function hubspotDescription(d: any) {
 export async function syncDealToHubSpot(dealId: string): Promise<{ status: "synced" | "failed" | "skipped"; error?: string }> {
   const d = await loadDeal(dealId);
   if (!d) return { status: "failed", error: "Deal not found" };
-  if (!config.hubspot.token) {
+  if (!(await hubspotConnected())) {
     await db()`update deals set hubspot_sync_status = 'skipped', hubspot_error = 'HubSpot not configured' where id = ${dealId}`;
+    return { status: "skipped" };
+  }
+  if (d.is_test) {
+    // Test deals stay out of the CRM.
+    await db()`update deals set hubspot_sync_status = 'skipped', hubspot_error = 'Test deal: not sent to HubSpot' where id = ${dealId}`;
     return { status: "skipped" };
   }
   try {
     const contactId = await upsertContact(
-      { email: d.email, firstName: d.first_name, lastName: d.last_name, phone: d.phone },
+      { email: d.email, firstName: d.first_name, lastName: d.last_name, phone: d.phone, role: "Client" },
       d.hubspot_contact_id,
     );
     if (contactId !== d.hubspot_contact_id) {
@@ -119,6 +124,17 @@ export async function syncDealToHubSpot(dealId: string): Promise<{ status: "sync
       d.hubspot_deal_id,
     );
     await associateDealWithContact(hubspotDealId, contactId);
+    // Vendors asked to quote, and the referral partner, show on the deal too (once they are in HubSpot).
+    const vendors = await db()`select distinct s.hubspot_company_id, s.hubspot_contact_id from supplier_invites i
+      join suppliers s on s.id = i.supplier_id where i.deal_id = ${dealId} and not s.is_test and s.hubspot_company_id is not null`;
+    for (const v of vendors) {
+      await associate("deals", hubspotDealId, "companies", v.hubspot_company_id);
+      if (v.hubspot_contact_id) await associate("deals", hubspotDealId, "contacts", v.hubspot_contact_id);
+    }
+    if (d.partner_id) {
+      const [p] = await db()`select hubspot_contact_id from partners where id = ${d.partner_id}`;
+      if (p?.hubspot_contact_id) await associate("deals", hubspotDealId, "contacts", p.hubspot_contact_id);
+    }
     await db()`update deals set hubspot_deal_id = ${hubspotDealId}, hubspot_sync_status = 'synced',
                hubspot_synced_at = now(), hubspot_error = null where id = ${dealId}`;
     await logEvent(dealId, "hubspot_synced", { contactId, dealId: hubspotDealId });
@@ -136,7 +152,7 @@ export async function setDealStage(dealId: string, stage: StageKey, outcome?: "w
                          where id = ${dealId} returning hubspot_deal_id`;
   if (!d) throw new Error("Deal not found");
   await logEvent(dealId, "stage_changed", { stage: stageLabel(stage), outcome: outcome ?? null });
-  if (!config.hubspot.token) return;
+  if (!(await hubspotConnected())) return;
   try {
     if (d.hubspot_deal_id) await updateDealStage(d.hubspot_deal_id, stage);
     else await syncDealToHubSpot(dealId);

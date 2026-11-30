@@ -88,9 +88,12 @@ describe("quote request → deal", () => {
     expect(fake.state.pipelines[0].stages.map(s => s.label)).toEqual([
       "New Request", "Waiting on Quotes", "Quotes Received", "Comparison Ready", "Awaiting Approval", "Sent to Client", "Closed",
     ]);
-    expect(fake.state.properties).toEqual([expect.objectContaining({ name: "cst_request_id", hasUniqueValue: true })]);
+    expect(fake.state.properties).toEqual([
+      expect.objectContaining({ name: "cst_request_id", hasUniqueValue: true, objectType: "deals" }),
+      expect.objectContaining({ name: "cst_role", objectType: "contacts" }),
+    ]);
     expect(fake.state.contacts).toHaveLength(1);
-    expect(fake.state.contacts[0].properties).toMatchObject({ email: "test.client@example.com", firstname: "Test", lastname: "Client" });
+    expect(fake.state.contacts[0].properties).toMatchObject({ email: "test.client@example.com", firstname: "Test", lastname: "Client", cst_role: "Client" });
     expect(fake.state.deals).toHaveLength(1);
     const hd = fake.state.deals[0];
     expect(hd.properties.dealname).toBe("CST-1001 · Multifamily · 118 Maple Row, Columbus, OH");
@@ -213,7 +216,7 @@ describe("quote request → deal", () => {
     await hubspot.setupHubSpot();
     expect(fake.state.pipelines).toHaveLength(1);
     expect(fake.state.pipelines[0].stages).toHaveLength(7);
-    expect(fake.state.properties).toHaveLength(1);
+    expect(fake.state.properties).toHaveLength(2);
     expect(fake.state.pipelines[0].stages.at(-1)!.metadata).toMatchObject({ isClosed: "true", probability: "1.0" });
   });
 

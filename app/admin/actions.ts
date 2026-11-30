@@ -7,7 +7,8 @@ import { revalidatePath } from "next/cache";
 import { config } from "@/lib/config";
 import { db, logEvent } from "@/lib/db";
 import { setDealStage, syncDealToHubSpot } from "@/lib/deals";
-import { setupHubSpot } from "@/lib/hubspot";
+import { hubspotConnected, saveHubSpotToken } from "@/lib/hubspot";
+import { syncAllToHubSpot, type SyncResult } from "@/lib/hubspot-sync";
 import { sendEmail } from "@/lib/notify";
 import { SESSION_COOKIE, createSessionToken, sessionCookieOptions } from "@/lib/session";
 import { requireAdmin } from "@/lib/admin-auth";
@@ -83,14 +84,38 @@ export async function toggleSupplier(form: FormData) {
   revalidatePath("/admin/suppliers");
 }
 
-export async function runHubSpotSetup(): Promise<{ ok: boolean; message: string }> {
+/** Saves the HubSpot key pasted on Settings, then sends everything over. */
+export async function connectHubSpot(_: unknown, form: FormData): Promise<{ ok: boolean; message: string }> {
   await requireAdmin();
-  try {
-    const r = await setupHubSpot();
-    return { ok: true, message: `HubSpot is ready. Request-ID property ${r.property}; pipeline has ${Object.keys(r.pipeline.stages).length} stages.` };
-  } catch (e) {
-    return { ok: false, message: (e as Error).message };
-  }
+  const token = String(form.get("token") ?? "").trim();
+  if (!token) return { ok: false, message: "Paste the key from HubSpot first." };
+  const error = await saveHubSpotToken(token);
+  if (error) return { ok: false, message: error };
+  revalidatePath("/admin/settings");
+  const r = await syncAllToHubSpot();
+  return { ok: r.ok, message: `HubSpot is connected. ${syncSummary(r)}` };
+}
+
+export async function runHubSpotSync(): Promise<{ ok: boolean; message: string }> {
+  await requireAdmin();
+  if (!(await hubspotConnected())) return { ok: false, message: "Connect HubSpot first." };
+  const r = await syncAllToHubSpot();
+  revalidatePath("/admin/settings");
+  return { ok: r.ok, message: syncSummary(r) };
+}
+
+function syncSummary(r: SyncResult) {
+  if (r.error && !r.vendors && !r.deals) return r.error;
+  const parts = [
+    [r.deals, "deal"], [r.vendors, "vendor"], [r.partners, "partner"], [r.messages, "website message"],
+    [r.quotes, "supplier quote"], [r.emails, "email"],
+  ].filter(([n]) => (n as number) > 0).map(([n, w]) => `${n} ${w}${n === 1 ? "" : "s"}`);
+  return [
+    parts.length ? `Sent to HubSpot: ${parts.join(", ")}.` : "HubSpot was already up to date.",
+    r.more ? "There is more; press Sync again (it also continues by itself)." : "",
+    r.failed ? `${r.failed} item${r.failed === 1 ? "" : "s"} failed and will be retried.` : "",
+    r.error ?? "",
+  ].filter(Boolean).join(" ");
 }
 
 export async function sendTestAlert(): Promise<{ ok: boolean; message: string }> {

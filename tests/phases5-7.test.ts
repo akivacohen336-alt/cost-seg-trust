@@ -9,6 +9,9 @@ import { createFakeServices } from "./fake-services";
 // Capture after() callbacks so tests can run them explicitly.
 const deferred: (() => unknown)[] = [];
 vi.mock("next/server", async orig => ({ ...(await orig<typeof import("next/server")>()), after: (fn: () => unknown) => { deferred.push(fn); } }));
+// The background HubSpot sync has its own tests (hubspot-sync.test.ts).
+const queuedSyncs = vi.hoisted(() => ({ count: 0 }));
+vi.mock("@/lib/hubspot-sync", async orig => ({ ...(await orig<typeof import("../lib/hubspot-sync")>()), queueHubSpotSync: () => { queuedSyncs.count++; } }));
 
 const fake = createFakeServices();
 let sql: any;
@@ -246,7 +249,7 @@ describe("phase 5: the 40-hour clock", () => {
     const no = await cronRoute.GET(new Request("http://localhost/api/cron/deadlines"));
     expect(no.status).toBe(401);
     const yes = await cronRoute.GET(new Request("http://localhost/api/cron/deadlines", { headers: { authorization: "Bearer test-cron-secret" } }));
-    expect(await yes.json()).toEqual({ ok: true, reminders: 0, expired: 0, closedDeals: 0 });
+    expect(await yes.json()).toMatchObject({ ok: true, reminders: 0, expired: 0, closedDeals: 0, hubspot: { ok: true } });
   });
 
   it("every link a supplier was sent keeps working after several re-sends", async () => {

@@ -1,26 +1,20 @@
 "use client";
 
-import { useState, useTransition } from "react";
-import { runHubSpotSetup, sendTestAlert } from "@/app/admin/actions";
+import { useActionState, useState, useTransition } from "react";
+import { connectHubSpot, runHubSpotSync, sendTestAlert } from "@/app/admin/actions";
 import { checkDeadlinesNow } from "@/app/admin/deal-actions";
 
-export default function SettingsActions({ hubspot, alerts }: { hubspot: boolean; alerts: boolean }) {
+export default function SettingsActions({ alerts }: { alerts: boolean }) {
   const [msg, setMsg] = useState<{ ok: boolean; message: string } | null>(null);
   const [pending, start] = useTransition();
   return (
     <div className="card" style={{ display: "grid", gap: 12 }}>
       <h3>Checks</h3>
       <div className="row">
-        <button className="btn dark" disabled={!hubspot || pending} onClick={() => start(async () => setMsg(await runHubSpotSetup()))}>
-          Set up HubSpot pipeline
-        </button>
         <button className="btn" disabled={!alerts || pending} onClick={() => start(async () => setMsg(await sendTestAlert()))}>
           Send me a test alert
         </button>
       </div>
-      <p className="small muted" style={{ margin: 0 }}>
-        HubSpot setup creates the "Cost Seg Trust" deal pipeline with your seven stages and a unique request-ID field that blocks duplicate deals. Running it again changes nothing.
-      </p>
       {pending ? <p className="small muted" style={{ margin: 0 }}>Working…</p> : null}
       {msg ? <p className={`notice ${msg.ok ? "ok" : "bad"}`} style={{ margin: 0 }}>{msg.message}</p> : null}
     </div>
@@ -36,6 +30,39 @@ export function DeadlineCheck() {
       <div><button className="btn" disabled={pending} onClick={() => start(async () => setMsg(await checkDeadlinesNow()))}>Check deadlines now</button></div>
       <p className="small muted" style={{ margin: 0 }}>Sends any due reminders and closes any quote windows that have run out. Running it twice never double-sends.</p>
       {msg ? <p className={`notice ${msg.ok ? "ok" : "bad"}`} style={{ margin: 0 }}>{msg.message}</p> : null}
+    </div>
+  );
+}
+
+/** Connect HubSpot (paste the key) and sync everything on demand. */
+export function HubSpotCard({ connected, lastSync }: { connected: boolean; lastSync: string | null }) {
+  const [state, action, saving] = useActionState(connectHubSpot, null);
+  const [msg, setMsg] = useState<{ ok: boolean; message: string } | null>(null);
+  const [pending, start] = useTransition();
+  return (
+    <div className="card" style={{ display: "grid", gap: 12 }} id="hubspot">
+      <h3>HubSpot</h3>
+      <p className="small" style={{ margin: 0 }}>
+        Sends your clients, vendors, referral partners, deals, website messages, supplier quotes and every email the site sends to a client or vendor into HubSpot.
+        It keeps going by itself. Test deals and test suppliers stay out.
+      </p>
+      {connected ? (
+        <div className="row">
+          <button className="btn dark" disabled={pending} onClick={() => start(async () => setMsg(await runHubSpotSync()))}>
+            {pending ? "Syncing…" : "Sync everything now"}
+          </button>
+          {lastSync ? <span className="small muted">Last sync: {lastSync}</span> : null}
+        </div>
+      ) : null}
+      <form action={action} className="row" style={{ gap: 12, alignItems: "end" }}>
+        <label className="field" style={{ flex: 1, minWidth: 240 }}>
+          {connected ? "Replace the HubSpot key" : "Paste your HubSpot key"}
+          <input type="password" name="token" autoComplete="off" placeholder="pat-na1-…" />
+        </label>
+        <button className="btn primary" type="submit" disabled={saving}>{saving ? "Connecting…" : "Connect HubSpot"}</button>
+      </form>
+      {state ? <p className={`notice ${state.ok ? "ok" : "bad"}`} role="status" style={{ margin: 0 }}>{state.message}</p> : null}
+      {msg ? <p className={`notice ${msg.ok ? "ok" : "bad"}`} role="status" style={{ margin: 0 }}>{msg.message}</p> : null}
     </div>
   );
 }

@@ -13,8 +13,11 @@ export function createFakeServices() {
     contacts: [] as Obj[],
     deals: [] as Obj[],
     associations: [] as { dealId: string; contactId: string }[],
+    companies: [] as Obj[],
+    engagements: [] as { kind: "emails" | "notes"; id: string; properties: Record<string, string>; associations: any[] }[],
+    links: [] as { from: string; fromId: string; to: string; toId: string }[],
     pipelines: [] as { id: string; label: string; stages: { id: string; label: string; metadata: any }[] }[],
-    properties: [] as { name: string; hasUniqueValue?: boolean }[],
+    properties: [] as { name: string; objectType?: string; hasUniqueValue?: boolean }[],
     emails: [] as any[],
     sms: [] as Record<string, string>[],
     calls: [] as string[],
@@ -26,7 +29,7 @@ export function createFakeServices() {
     hideNextContactLookup: false, // simulate search lag: next GET by email says 404 even if it exists
   };
 
-  const uniqueDealProps = () => state.properties.filter(p => p.hasUniqueValue).map(p => p.name);
+  const uniqueDealProps = () => state.properties.filter(p => p.hasUniqueValue && (p.objectType ?? "deals") === "deals").map(p => p.name);
 
   const server = http.createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -87,19 +90,48 @@ export function createFakeServices() {
       pl.stages.push(st);
       return send(201, st);
     }
-    m = p.match(/^\/crm\/v3\/properties\/deals\/([^/]+)$/);
+    m = p.match(/^\/crm\/v3\/properties\/(deals|contacts|companies)\/([^/]+)$/);
     if (m && req.method === "GET") {
-      const prop = state.properties.find(x => x.name === m![1]);
+      const prop = state.properties.find(x => x.name === m![2] && (x.objectType ?? "deals") === m![1]);
       return prop ? send(200, prop) : send(404, { message: "Property does not exist" });
     }
-    if (p === "/crm/v3/properties/deals" && req.method === "POST") {
+    m = p.match(/^\/crm\/v3\/properties\/(deals|contacts|companies)$/);
+    if (m && req.method === "POST") {
       const b = json();
-      if (state.properties.some(x => x.name === b.name)) return send(409, { message: "Property already exists" });
-      state.properties.push(b);
+      if (state.properties.some(x => x.name === b.name && (x.objectType ?? "deals") === m![1])) return send(409, { message: "Property already exists" });
+      state.properties.push({ ...b, objectType: m[1] });
       return send(201, b);
     }
 
+    // companies
+    if (p === "/crm/v3/objects/companies" && req.method === "POST") {
+      const c = { id: id(), properties: { ...json().properties } };
+      state.companies.push(c);
+      return send(201, c);
+    }
+    if (p === "/crm/v3/objects/companies/search" && req.method === "POST") {
+      const f = json().filterGroups[0].filters[0];
+      return send(200, { results: state.companies.filter(c => c.properties[f.propertyName] === f.value) });
+    }
+    m = p.match(/^\/crm\/v3\/objects\/companies\/([^/]+)$/);
+    if (m && req.method === "PATCH") {
+      const c = state.companies.find(x => x.id === m![1]);
+      if (!c) return send(404, { message: "not found" });
+      Object.assign(c.properties, json().properties);
+      return send(200, c);
+    }
+
+    // emails and notes (engagements)
+    m = p.match(/^\/crm\/v3\/objects\/(emails|notes)$/);
+    if (m && req.method === "POST") {
+      const b = json();
+      const e = { kind: m[1] as "emails" | "notes", id: id(), properties: b.properties, associations: b.associations ?? [] };
+      state.engagements.push(e);
+      return send(201, e);
+    }
+
     // contacts
+    if (p === "/crm/v3/objects/contacts" && req.method === "GET") return send(200, { results: state.contacts.slice(0, 1) });
     if (p === "/crm/v3/objects/contacts" && req.method === "POST") {
       const b = json();
       const email = String(b.properties.email).toLowerCase();
@@ -150,6 +182,13 @@ export function createFakeServices() {
         return send(200, d);
       }
     }
+    m = p.match(/^\/crm\/v4\/objects\/(\w+)\/([^/]+)\/associations\/default\/(\w+)\/([^/]+)$/);
+    if (m && req.method === "PUT" && !(m[1] === "deals" && m[3] === "contacts")) {
+      if (!state.links.some(l => l.from === m![1] && l.fromId === m![2] && l.to === m![3] && l.toId === m![4])) {
+        state.links.push({ from: m[1], fromId: m[2], to: m[3], toId: m[4] });
+      }
+      return send(200, { status: "COMPLETE" });
+    }
     m = p.match(/^\/crm\/v4\/objects\/deals\/([^/]+)\/associations\/default\/contacts\/([^/]+)$/);
     if (m && req.method === "PUT") {
       if (!state.associations.some(a => a.dealId === m![1] && a.contactId === m![2])) {
@@ -167,7 +206,7 @@ export function createFakeServices() {
     })),
     close: () => new Promise<void>(r => server.close(() => r())),
     reset() {
-      state.contacts = []; state.deals = []; state.associations = []; state.pipelines = []; state.properties = [];
+      state.contacts = []; state.deals = []; state.associations = []; state.companies = []; state.engagements = []; state.links = []; state.pipelines = []; state.properties = [];
       state.emails = []; state.sms = []; state.calls = []; state.failHubSpot = 0;
       state.ai = []; state.aiExtract = null; state.aiSummary = "AI summary of the quotes."; state.aiRefuse = false; state.hideNextContactLookup = false;
     },

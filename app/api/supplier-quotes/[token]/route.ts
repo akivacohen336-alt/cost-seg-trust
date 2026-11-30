@@ -3,6 +3,7 @@ import { standardizeQuote } from "@/lib/ai";
 import { type QuoteValues } from "@/lib/quote-fields";
 import { MAX_PDF, quoteSchema } from "@/lib/quote-schema";
 import { declineSupplierQuote, submitSupplierQuote } from "@/lib/suppliers";
+import { queueHubSpotSync } from "@/lib/hubspot-sync";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -19,6 +20,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ token: 
   if (form.get("action") === "decline") {
     const reason = String(form.get("reason") ?? "").trim().slice(0, 500) || null;
     const ok = await declineSupplierQuote(token, reason);
+    if (ok) queueHubSpotSync(true);
     return ok ? NextResponse.json({ ok: true }) : NextResponse.json({ ok: false, error: "This link has already been used or is no longer valid." }, { status: 409 });
   }
 
@@ -50,5 +52,6 @@ export async function POST(req: Request, { params }: { params: Promise<{ token: 
 
   // Read the proposal with AI after answering, so the supplier isn't kept waiting.
   if (pdf) after(() => standardizeQuote(saved.quoteId).then(() => undefined));
+  queueHubSpotSync(true);
   return NextResponse.json({ ok: true });
 }
