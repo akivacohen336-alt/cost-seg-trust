@@ -38,7 +38,7 @@ export const config = {
   },
 
   cronSecret: env("CRON_SECRET"),
-  quoteWindowHours: Number(env("QUOTE_WINDOW_HOURS") ?? 168), // 1 week
+  quoteWindowHours: Number(env("QUOTE_WINDOW_HOURS") ?? 336), // 2 weeks
   reminderAfterHours: Number(env("REMINDER_AFTER_HOURS") ?? 24),
   maxSuppliersPerDeal: 10,
 

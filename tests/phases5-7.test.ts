@@ -120,16 +120,16 @@ describe("phase 5: sending to suppliers", () => {
         expect(e.text).not.toContain(secret);
       }
       expect(e.text).toContain("$2,400,000");
-      expect(e.html).toContain("(1 week)");
+      expect(e.html).toContain("(2 weeks)");
     }
     // Only a hash of each link is stored.
     const toks = Object.values(tokensBySupplier());
     const invites = await sql`select token_hash, due_at, invited_at from supplier_invites`;
     for (const t of toks) expect(invites.map((i: any) => i.token_hash)).toContain(suppliers.hashToken(t as string));
     expect(JSON.stringify(invites)).not.toContain(toks[0]);
-    // 1-week window.
+    // 2-week window.
     const hours = (invites[0].due_at - invites[0].invited_at) / 3.6e6;
-    expect(hours).toBeCloseTo(168, 1);
+    expect(hours).toBeCloseTo(336, 1);
 
     expect(await stageOf(dealId)).toBe("waiting_on_quotes");
     expect(fake.state.deals[0].properties.dealstage).toBe(await hsStage("Waiting on Quotes"));
@@ -226,7 +226,7 @@ describe("phase 5: the 40-hour clock", () => {
     expect(await suppliers.runDeadlines()).toEqual({ reminders: 0, expired: 1, closedDeals: 1 });
     expect(await suppliers.runDeadlines()).toEqual({ reminders: 0, expired: 0, closedDeals: 0 });
     expect(await stageOf(dealId)).toBe("quotes_received");
-    expect(fake.state.emails.find(e => e.to.includes("aron.turen@gmail.com")).subject).toBe("CST-1001: 168-hour window closed, 1 of 2 quotes in");
+    expect(fake.state.emails.find(e => e.to.includes("aron.turen@gmail.com")).subject).toBe("CST-1001: quote window closed, 1 of 2 quotes in");
 
     // A late supplier can still answer an expired invite.
     expect((await submitForm(first.b, { fee: "6100" })).status).toBe(200);
@@ -247,6 +247,16 @@ describe("phase 5: the 40-hour clock", () => {
     expect(no.status).toBe(401);
     const yes = await cronRoute.GET(new Request("http://localhost/api/cron/deadlines", { headers: { authorization: "Bearer test-cron-secret" } }));
     expect(await yes.json()).toEqual({ ok: true, reminders: 0, expired: 0, closedDeals: 0 });
+  });
+
+  it("every link a supplier was sent keeps working after several re-sends", async () => {
+    const dealId = await newDeal();
+    await suppliers.sendDealToSuppliers(dealId, [S.a]);
+    const [inv] = await sql`select id from supplier_invites`;
+    const links: string[] = [];
+    for (let i = 0; i < 3; i++) links.push((await suppliers.resendInvite(inv.id)).link!.split("/q/")[1]);
+    for (const t of links) expect((await suppliers.findInvite(t))?.invite.id).toBe(inv.id);
+    expect((await submitForm(links[0], { fee: "4000" })).status).toBe(200);
   });
 
   it("resending a link rotates it and is refused after a response", async () => {

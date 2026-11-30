@@ -114,7 +114,7 @@ export async function sendDealToSuppliers(dealId: string, supplierIds: string[])
   return { invited, skipped: unique.length - invited };
 }
 
-/** Issues a fresh link (the old one stops working) and emails it again. */
+/** Issues a fresh link and emails it again. Every earlier link keeps working too. */
 export async function resendInvite(inviteId: string) {
   const sql = db();
   const [inv] = await sql`select i.*, s.company_name, s.contact_name, s.email::text as email
@@ -122,7 +122,7 @@ export async function resendInvite(inviteId: string) {
   if (!inv || inv.status === "submitted" || inv.status === "declined") return { ok: false };
   if (!(await canReach(inv.deal_id, inv.supplier_id))) return { ok: false };
   const token = newToken();
-  await sql`update supplier_invites set previous_token_hash = token_hash, token_hash = ${hashToken(token)}, link_sent_count = link_sent_count + 1 where id = ${inviteId}`;
+  await sql`update supplier_invites set older_token_hashes = case when previous_token_hash is null then older_token_hashes else array_append(older_token_hashes, previous_token_hash) end, previous_token_hash = token_hash, token_hash = ${hashToken(token)}, link_sent_count = link_sent_count + 1 where id = ${inviteId}`;
   const d = await loadDeal(inv.deal_id);
   await emailInvite(d, inv, token, inv.due_at, "invite");
   await logEvent(inv.deal_id, "supplier_link_resent", { supplier: inv.company_name });
@@ -135,7 +135,7 @@ export async function findInvite(token: string) {
   const [inv] = await db()`
     select i.*, s.company_name, s.contact_name, s.email::text as supplier_email
     from supplier_invites i join suppliers s on s.id = i.supplier_id
-    where i.token_hash = ${hashToken(token)} or i.previous_token_hash = ${hashToken(token)}
+    where i.token_hash = ${hashToken(token)} or i.previous_token_hash = ${hashToken(token)} or ${hashToken(token)} = any(i.older_token_hashes)
     limit 1`;
   if (!inv) return null;
   const d = await loadDeal(inv.deal_id);
@@ -232,7 +232,7 @@ export async function runDeadlines(now = new Date()) {
     if (!(await canReach(inv.deal_id, inv.supplier_id))) continue;
     const [s] = await sql`select * from suppliers where id = ${inv.supplier_id}`;
     const token = newToken();
-    await sql`update supplier_invites set previous_token_hash = token_hash, token_hash = ${hashToken(token)}, link_sent_count = link_sent_count + 1 where id = ${inv.id}`;
+    await sql`update supplier_invites set older_token_hashes = case when previous_token_hash is null then older_token_hashes else array_append(older_token_hashes, previous_token_hash) end, previous_token_hash = token_hash, token_hash = ${hashToken(token)}, link_sent_count = link_sent_count + 1 where id = ${inv.id}`;
     await emailInvite(await loadDeal(inv.deal_id), s, token, inv.due_at, "reminder");
     await logEvent(inv.deal_id, "supplier_reminded", { supplier: s.company_name });
     result.reminders++;
@@ -255,7 +255,7 @@ export async function runDeadlines(now = new Date()) {
     const c = await inviteCounts(d.id);
     await logEvent(d.id, "quote_window_closed", { submitted: c.submitted, declined: c.declined, expired: c.expired });
     if (c.submitted > 0) await setDealStage(d.id, "quotes_received");
-    await alertOwner(d.id, `CST-${d.number}: ${config.quoteWindowHours}-hour window closed, ${c.submitted} of ${c.total} quotes in`,
+    await alertOwner(d.id, `CST-${d.number}: quote window closed, ${c.submitted} of ${c.total} quotes in`,
       c.submitted > 0 ? "You can build the comparison now." : "No quotes came in. Consider inviting more suppliers.", dealLink(d.id));
     result.closedDeals++;
   }
