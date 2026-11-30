@@ -54,6 +54,13 @@ export function HubSpotCard({ connected, lastSync }: { connected: boolean; lastS
           {lastSync ? <span className="small muted">Last sync: {lastSync}</span> : null}
         </div>
       ) : null}
+      {!connected ? (
+        <ol className="small" style={{ margin: 0, paddingLeft: 18, display: "grid", gap: 4 }}>
+          <li>In HubSpot, click the gear icon (top right) and search <b>private apps</b> (it may be called Legacy apps). Create one named Cost Seg Trust.</li>
+          <li>Under Scopes, tick read and write for <b>contacts</b>, <b>companies</b> and <b>deals</b>, plus <b>sales-email-read</b>. (The crm.schemas boxes for the same three are a nice extra.)</li>
+          <li>Click Create, copy the access token, paste it here and press Connect HubSpot.</li>
+        </ol>
+      ) : null}
       <form action={action} className="row" style={{ gap: 12, alignItems: "end" }}>
         <label className="field" style={{ flex: 1, minWidth: 240 }}>
           {connected ? "Replace the HubSpot key" : "Paste your HubSpot key"}

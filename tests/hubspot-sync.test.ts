@@ -185,6 +185,19 @@ describe("HubSpot full sync", () => {
     expect(await hubspot.hubspotConnected()).toBe(false);
   });
 
+  it("still works when the key lacks permission to add fields (no role field, no duplicates)", async () => {
+    fake.state.denySchemas = true;
+    await newDeal();
+    const r = await sync.syncAllToHubSpot();
+    expect(r).toMatchObject({ ok: true, vendors: 2, failed: 0 });
+    expect(fake.state.properties).toHaveLength(0);
+    expect(fake.state.deals).toHaveLength(1);
+    expect(role("dana.client@example.com")).toBeUndefined();
+    await sql`update deals set stage = 'waiting_on_quotes'`;
+    await sync.syncAllToHubSpot();
+    expect(fake.state.deals).toHaveLength(1);
+  });
+
   it("only one sync runs at a time", async () => {
     const [a, b] = await Promise.all([sync.syncAllToHubSpot(), sync.syncAllToHubSpot()]);
     expect([a.error, b.error].filter(Boolean)).toEqual(["A sync is already running. Try again in a minute."]);

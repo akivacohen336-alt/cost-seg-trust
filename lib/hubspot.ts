@@ -99,7 +99,7 @@ const safeJson = (t: string) => { try { return JSON.parse(t); } catch { return t
 
 // ---------- One-time setup: pipeline + unique request-id property ----------
 
-type PipelineCache = { pipelineId: string; stages: Record<StageKey, string> };
+type PipelineCache = { pipelineId: string; stages: Record<StageKey, string>; noRequestId?: boolean; noRole?: boolean };
 
 async function ensureProperty(objectType: "deals" | "contacts" | "companies", def: Record<string, unknown> & { name: string }) {
   try {
@@ -111,6 +111,8 @@ async function ensureProperty(objectType: "deals" | "contacts" | "companies", de
   try {
     await hs("POST", `/crm/v3/properties/${objectType}`, def);
   } catch (e) {
+    // The key may lack the "schemas" permission: then we simply work without this field.
+    if (e instanceof HubSpotError && e.status === 403) return "missing" as const;
     if (!(e instanceof HubSpotError) || e.status !== 409) throw e; // made a moment ago by another run
     return "exists" as const;
   }
@@ -146,7 +148,7 @@ export function ensureRoleProperty() {
   });
 }
 
-export async function ensurePipeline(): Promise<PipelineCache> {
+export async function ensurePipeline(missing: { noRequestId?: boolean; noRole?: boolean } = {}): Promise<PipelineCache> {
   const list = await hs<{ results: { id: string; label: string; stages: { id: string; label: string }[] }[] }>(
     "GET", "/crm/v3/pipelines/deals",
   );
@@ -174,15 +176,21 @@ export async function ensurePipeline(): Promise<PipelineCache> {
   for (const [i, s] of STAGES.entries()) {
     let found = p.stages.find(x => x.label.trim().toLowerCase() === s.label.toLowerCase());
     if (!found) {
-      found = await hs("POST", `/crm/v3/pipelines/deals/${p.id}/stages`, {
-        label: s.label,
-        displayOrder: i,
-        metadata: { probability: s.probability, ...("closed" in s ? { isClosed: "true" } : {}) },
-      });
+      try {
+        found = await hs("POST", `/crm/v3/pipelines/deals/${p.id}/stages`, {
+          label: s.label,
+          displayOrder: i,
+          metadata: { probability: s.probability, ...("closed" in s ? { isClosed: "true" } : {}) },
+        });
+      } catch (e) {
+        // No permission to add stages: use the pipeline's own stage in the same position.
+        if (!(e instanceof HubSpotError) || e.status !== 403 || !p.stages.length) throw e;
+        found = p.stages[Math.min(i, p.stages.length - 1)];
+      }
     }
     stages[s.key] = found!.id;
   }
-  const cache = { pipelineId: p.id, stages };
+  const cache: PipelineCache = { pipelineId: p.id, stages, ...missing };
   await db()`insert into app_settings (key, value) values ('hubspot_pipeline', ${db().json(cache)})
              on conflict (key) do update set value = excluded.value, updated_at = now()`;
   return cache;
@@ -191,15 +199,13 @@ export async function ensurePipeline(): Promise<PipelineCache> {
 async function pipelineIds(): Promise<PipelineCache> {
   const [row] = await db()`select value from app_settings where key = 'hubspot_pipeline'`;
   if (row) return row.value as PipelineCache;
-  await ensureRequestIdProperty();
-  await ensureRoleProperty();
-  return ensurePipeline();
+  return (await setupHubSpot()).pipeline;
 }
 
 export async function setupHubSpot() {
   const property = await ensureRequestIdProperty();
-  await ensureRoleProperty();
-  const pipeline = await ensurePipeline();
+  const role = await ensureRoleProperty();
+  const pipeline = await ensurePipeline({ noRequestId: property === "missing", noRole: role === "missing" });
   return { property, pipeline };
 }
 
@@ -218,7 +224,8 @@ export async function upsertContact(c: ContactInput, knownId?: string | null): P
   const properties: Record<string, string> = { email: c.email, firstname: c.firstName, lastname: c.lastName };
   if (c.phone) properties.phone = c.phone;
   if (c.company) properties.company = c.company;
-  if (c.role) properties[ROLE_PROPERTY] = c.role;
+  const { noRole } = await pipelineIds();
+  if (c.role && !noRole) properties[ROLE_PROPERTY] = c.role;
 
   if (knownId) {
     try {
@@ -236,7 +243,7 @@ export async function upsertContact(c: ContactInput, knownId?: string | null): P
   }
   try {
     const created = await hs<{ id: string }>("POST", "/crm/v3/objects/contacts", {
-      properties: c.roleIfNew && !c.role ? { ...properties, [ROLE_PROPERTY]: c.roleIfNew } : properties,
+      properties: c.roleIfNew && !c.role && !noRole ? { ...properties, [ROLE_PROPERTY]: c.roleIfNew } : properties,
     });
     return created.id;
   } catch (e) {
@@ -277,14 +284,14 @@ export type DealInput = {
 };
 
 export async function upsertDeal(d: DealInput, knownId?: string | null): Promise<string> {
-  const { pipelineId, stages } = await pipelineIds();
-  const properties = {
+  const { pipelineId, stages, noRequestId } = await pipelineIds();
+  const properties: Record<string, string> = {
     dealname: d.name,
     pipeline: pipelineId,
     dealstage: stages[d.stage],
     description: d.description,
-    [REQUEST_ID_PROPERTY]: d.requestId,
   };
+  if (!noRequestId) properties[REQUEST_ID_PROPERTY] = d.requestId;
 
   if (knownId) {
     try {
@@ -294,7 +301,7 @@ export async function upsertDeal(d: DealInput, knownId?: string | null): Promise
       if (!(e instanceof HubSpotError) || e.status !== 404) throw e;
     }
   }
-  const existing = await findDealByRequestId(d.requestId);
+  const existing = noRequestId ? null : await findDealByRequestId(d.requestId);
   if (existing) {
     await hs("PATCH", `/crm/v3/objects/deals/${existing}`, { properties });
     return existing;
@@ -304,7 +311,7 @@ export async function upsertDeal(d: DealInput, knownId?: string | null): Promise
     return created.id;
   } catch (e) {
     // The unique request-id property already exists on a deal: use that deal.
-    if (e instanceof HubSpotError && (e.status === 409 || e.status === 400)) {
+    if (!noRequestId && e instanceof HubSpotError && (e.status === 409 || e.status === 400)) {
       const id = await findDealByRequestId(d.requestId);
       if (id) {
         await hs("PATCH", `/crm/v3/objects/deals/${id}`, { properties });

@@ -26,6 +26,7 @@ export function createFakeServices() {
     aiSummary: "AI summary of the quotes.",
     aiRefuse: false,
     failHubSpot: 0, // number of upcoming HubSpot calls to fail with 500
+    denySchemas: false, // key without the crm.schemas permissions: creating fields answers 403
     hideNextContactLookup: false, // simulate search lag: next GET by email says 404 even if it exists
   };
 
@@ -97,6 +98,7 @@ export function createFakeServices() {
     }
     m = p.match(/^\/crm\/v3\/properties\/(deals|contacts|companies)$/);
     if (m && req.method === "POST") {
+      if (state.denySchemas) return send(403, { message: "This app hasn't been granted all required scopes" });
       const b = json();
       if (state.properties.some(x => x.name === b.name && (x.objectType ?? "deals") === m![1])) return send(409, { message: "Property already exists" });
       state.properties.push({ ...b, objectType: m[1] });
@@ -208,7 +210,7 @@ export function createFakeServices() {
     reset() {
       state.contacts = []; state.deals = []; state.associations = []; state.companies = []; state.engagements = []; state.links = []; state.pipelines = []; state.properties = [];
       state.emails = []; state.sms = []; state.calls = []; state.failHubSpot = 0;
-      state.ai = []; state.aiExtract = null; state.aiSummary = "AI summary of the quotes."; state.aiRefuse = false; state.hideNextContactLookup = false;
+      state.denySchemas = false; state.ai = []; state.aiExtract = null; state.aiSummary = "AI summary of the quotes."; state.aiRefuse = false; state.hideNextContactLookup = false;
     },
   };
 }
