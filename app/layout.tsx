@@ -8,6 +8,7 @@ export const metadata: Metadata = {
   description:
     "Submit your property once and compare cost segregation quotes from multiple providers side by side. Free, with no obligation.",
   icons: { icon: "/img/favicon.png", apple: "/img/apple-touch-icon.png" },
+  other: { "business-profile-verification": "RHGaRFaMxtmDggnmrKhyuMlSOkqaIG5hQyP2DCvmbVg" },
 };
 
 // Styles: the public site (app/(site)) uses Tailwind with the Lovable look;
